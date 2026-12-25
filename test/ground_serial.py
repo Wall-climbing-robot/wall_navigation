@@ -1,5 +1,7 @@
 """Isolated bridge checks with the real pySerial loopback, no device access."""
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -19,6 +21,46 @@ def wait_for(check, limit=1.0):
         if time.monotonic() - start > limit:
             raise TimeoutError("serial test deadline")
         time.sleep(.001)
+
+
+def check_firmware_format():
+    """Compile the repository's decoder against an in-memory Arduino serial stub."""
+    source = (Path(__file__).resolve().parents[1] /
+              'arduino/robot_control/robot_control.ino').read_text()
+    parser = source[source.index("void readJetson() {"):source.index("void readRC() {")]
+    crc = source[source.index("uint8_t crc8("):]
+    stub = r'''
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <iostream>
+#define MAX_SPEED_MMS 500
+#define constrain(x, a, b) std::clamp<int>((x), (a), (b))
+int16_t autoLeft, autoRight;
+unsigned long lastCmdMs = 0;
+unsigned long millis() { return 100; }
+struct Input {
+  bool available() { return std::cin.peek() != EOF; }
+  uint8_t read() { return std::cin.get(); }
+  void println(const char *) {}
+} Serial;
+'''
+    with tempfile.TemporaryDirectory() as temp:
+        exe = str(Path(temp) / "decoder")
+        cpp = stub + crc + parser + """
+int main() {
+  readJetson();
+  std::cout << autoLeft << " " << autoRight << " " << lastCmdMs;
+}
+"""
+        subprocess.run(['g++', '-std=c++17', '-x', 'c++', '-', '-o', exe],
+                       input=cpp.encode(), check=True)
+        for l, r in [(0, 0), (300, 300), (-150, 150), (150, -150), (-500, -500)]:
+            data = encode_wheels(l, r, "binary")
+            assert subprocess.check_output([exe], input=data) == f"{l} {r} 100".encode()
+            bad = data[:-1] + bytes([data[-1] ^ 1])
+            assert subprocess.check_output([exe], input=bad) == b"0 0 0"
+    print("Firmware parser verified with five valid frames and five bad checksums")
 
 
 def check_bridge():
@@ -106,6 +148,7 @@ def check_bridge():
 
 
 if __name__ == '__main__':
+    check_firmware_format()
     assert encode_wheels(0, 0, 'binary') == bytes.fromhex('aa55 0000 0000 00')
     rclpy.init()
     try:

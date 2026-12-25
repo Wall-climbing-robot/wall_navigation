@@ -642,8 +642,18 @@ bool OmniPidPursuitController::isCollisionDetected(const nav_msgs::msg::Path & p
         unsigned int cy = my + dy;
         unsigned int size_x = costmap->getSizeInCellsX();
         unsigned int size_y = costmap->getSizeInCellsY();
-        if (cx >= size_x || cy >= size_y) continue;  // 超出 costmap 范围
-        if (costmap->getCost(cx, cy) >= nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE) {
+        if (cx >= size_x || cy >= size_y) {
+          if (turn_then_drive_) {
+            return true;
+          }
+          continue;
+        }
+        // 253 already includes the inscribed radius measured from the robot
+        // center. Sweeping that threshold over the whole disk counts it twice.
+        // Check the disk itself for lethal and unknown cells (254 and 255).
+        const auto threshold = turn_then_drive_ && (dx != 0 || dy != 0) ?
+          nav2_costmap_2d::LETHAL_OBSTACLE : nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
+        if (costmap->getCost(cx, cy) >= threshold) {
           return true;
         }
       }
