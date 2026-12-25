@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "nav2_core/controller.hpp"
+#include "pb_omni_pid_pursuit_controller/ground_motion.hpp"
 #include "pb_omni_pid_pursuit_controller/pid.hpp"
 #include "visualization_msgs/msg/marker_array.hpp"
 
@@ -265,7 +266,14 @@ private:
   nav2_costmap_2d::Costmap2D * costmap_;
   rclcpp::Logger logger_{rclcpp::get_logger("OmniPidPursuitController")};
   rclcpp::Clock::SharedPtr clock_;
-  double last_velocity_scaling_factor_;
+  double last_velocity_scaling_factor_{0.0};
+  bool turn_then_drive_{false};
+  ground::Settings ground_settings_;
+  ground::GroundMotion ground_motion_;
+  double ground_speed_limit_{0.0};
+
+  geometry_msgs::msg::TwistStamped computeGroundCommand(
+    const geometry_msgs::msg::PoseStamped & pose, const nav_msgs::msg::Path & path);
 
   std::shared_ptr<PID> move_pid_;
   std::shared_ptr<PID> heading_pid_;

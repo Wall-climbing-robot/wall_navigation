@@ -14,6 +14,8 @@
 
 #include "pb_omni_pid_pursuit_controller/omni_pid_pursuit_controller.hpp"
 
+#include <chrono>
+
 #include "nav2_core/exceptions.hpp"
 #include "nav2_util/geometry_utils.hpp"
 #include "nav2_util/node_utils.hpp"
@@ -135,7 +137,9 @@ void OmniPidPursuitController::configure(
   node->get_parameter(
     plugin_name_ + ".use_rotate_to_heading_treshold", use_rotate_to_heading_treshold_);
   node->get_parameter(plugin_name_ + ".holonomic", holonomic_);
-  // ...
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".turn_then_drive", rclcpp::ParameterValue(false));
+  node->get_parameter(plugin_name_ + ".turn_then_drive", turn_then_drive_);
   node->get_parameter(
     plugin_name_ + ".min_approach_linear_velocity", min_approach_linear_velocity_);
   node->get_parameter(
@@ -161,6 +165,33 @@ void OmniPidPursuitController::configure(
     plugin_name_ + ".max_velocity_scaling_factor_rate", max_velocity_scaling_factor_rate_);
 
   node->get_parameter("controller_frequency", control_frequency);
+
+  if (turn_then_drive_) {
+    auto load = [&](const std::string & key, double & value) {
+      const auto name = plugin_name_ + "." + key;
+      declare_parameter_if_not_declared(node, name, rclcpp::ParameterValue(value));
+      node->get_parameter(name, value);
+    };
+    auto & cfg = ground_settings_;
+    load("turn_exit_angle", cfg.turn_exit);
+    load("corner_tolerance", cfg.corner_tolerance);
+    load("drive_stop_time", cfg.drive_stop_time);
+    load("turn_stop_time", cfg.turn_stop_time);
+    load("turn_timeout", cfg.turn_timeout);
+    load("turn_sign", cfg.turn_sign);
+    load("min_turn_speed", cfg.min_turn_speed);
+    cfg.turn_enter = use_rotate_to_heading_treshold_;
+    cfg.max_turn_speed = std::min(v_angular_max_, -v_angular_min_);
+    cfg.turn_gain = rotation_kp_;
+    cfg.min_drive_speed = min_approach_linear_velocity_;
+    cfg.max_drive_speed = v_linear_max_;
+    cfg.slow_distance = approach_velocity_scaling_dist_;
+    if (holonomic_ || !use_rotate_to_heading_ || !enable_rotation_ || !cfg.valid() ||
+        !std::isfinite(lookahead_dist_) || lookahead_dist_ <= cfg.corner_tolerance) {
+      throw nav2_core::PlannerException("Invalid turn_then_drive configuration");
+    }
+    ground_speed_limit_ = cfg.max_drive_speed;
+  }
 
   transform_tolerance_ = tf2::durationFromSec(transform_tolerance);
   control_duration_ = 1.0 / control_frequency;
@@ -193,6 +224,7 @@ void OmniPidPursuitController::cleanup()
 
 void OmniPidPursuitController::activate()
 {
+  ground_motion_.reset();
   RCLCPP_INFO(
     logger_,
     "Activating controller: %s of type "
@@ -228,6 +260,18 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
 
   nav2_costmap_2d::Costmap2D * costmap = costmap_ros_->getCostmap();
   std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*(costmap->getMutex()));
+
+  if (turn_then_drive_) {
+    try {
+      return computeGroundCommand(pose, transformGlobalPlan(pose));
+    } catch (const nav2_core::PlannerException &) {
+      // After a blocked path or bad transform, require a new standstill period.
+      if (ground_motion_.phase() != ground::GroundMotion::Phase::Fault) {
+        ground_motion_.reset();
+      }
+      throw;
+    }
+  }
 
   // Transform path to robot base frame
   auto transformed_plan = transformGlobalPlan(pose);
@@ -300,8 +344,92 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
   return cmd_vel;
 }
 
+geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeGroundCommand(
+  const geometry_msgs::msg::PoseStamped & pose, const nav_msgs::msg::Path & path)
+{
+  const auto & cfg = ground_settings_;
+  std::vector<ground::Point> points;
+  points.reserve(path.poses.size());
+  for (const auto & p : path.poses) {
+    const auto & xy = p.pose.position;
+    if (!std::isfinite(xy.x) || !std::isfinite(xy.y)) {
+      throw nav2_core::PlannerException("Non-finite path point");
+    }
+    points.push_back({xy.x, xy.y});
+  }
+  const auto target = ground::selectTarget(
+    points, lookahead_dist_, cfg.turn_enter, cfg.corner_tolerance);
+  // transformGlobalPlan already erased the prefix before path.poses.front().
+  // Once a corner has been reached, never aim back at its incoming leg.
+  if (target.passed > 0) {
+    auto begin = global_plan_.poses.begin();
+    global_plan_.poses.erase(begin, begin + target.passed);
+  }
+  auto carrot = path.poses.front();
+  carrot.pose.position.x = target.aim.x;
+  carrot.pose.position.y = target.aim.y;
+  carrot_pub_->publish(createCarrotMsg(carrot));
+
+  using Clock = std::chrono::steady_clock;
+  const auto now = std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+  const auto cmd = ground_motion_.step(target, now, cfg);
+  if (ground_motion_.phase() == ground::GroundMotion::Phase::Fault) {
+    throw nav2_core::PlannerException("Turn timed out. Check heading, turn sign and drive.");
+  }
+
+  geometry_msgs::msg::TwistStamped out;
+  out.header = pose.header;
+  if (cmd.linear == 0.0 && cmd.angular == 0.0) {
+    return out;
+  }
+
+  // Check the current footprint, the local plan and the actual straight line
+  // along base X. The latter can differ from the plan within the yaw tolerance.
+  nav_msgs::msg::Path samples;
+  auto sample = [&](double x, double y) {
+    geometry_msgs::msg::PoseStamped local, mapped;
+    local.header = path.header;
+    local.pose.position.x = x;
+    local.pose.position.y = y;
+    local.pose.orientation.w = 1.0;
+    if (!transformPose(costmap_ros_->getGlobalFrameID(), local, mapped)) {
+      throw nav2_core::PlannerException("Cannot transform collision sample");
+    }
+    samples.poses.push_back(mapped);
+  };
+  sample(0.0, 0.0);
+  if (cmd.linear > 0.0) {
+    const double span = std::min(lookahead_dist_, target.remaining);
+    const double step = costmap_->getResolution() * 0.5;
+    for (double x = step; x < span; x += step) {
+      sample(x, 0.0);
+    }
+    sample(span, 0.0);
+    for (const auto & p : points) {
+      sample(p.x, p.y);
+      if (ground::range(p) >= span) {
+        break;
+      }
+    }
+  }
+  if (isCollisionDetected(samples)) {
+    throw nav2_core::PlannerException("Ground path blocked. Stop and replan.");
+  }
+
+  out.twist.linear.x = std::min(cmd.linear, ground_speed_limit_);
+  out.twist.angular.z = cmd.angular;
+  return out;
+}
+
 void OmniPidPursuitController::setPlan(const nav_msgs::msg::Path & path)
 {
+  std::lock_guard<std::mutex> guard(mutex_);
+  if (turn_then_drive_ &&
+      (path.poses.empty() || global_plan_.poses.empty() ||
+       path.header.frame_id != global_plan_.header.frame_id ||
+       euclidean_distance(path.poses.back(), global_plan_.poses.back()) > 0.10)) {
+    ground_motion_.reset();
+  }
   global_plan_ = path;
   // 新路径 → 重置 PID 积分和上一次误差，防止旧累积量污染新导航
   move_pid_->reset();
@@ -309,8 +437,16 @@ void OmniPidPursuitController::setPlan(const nav_msgs::msg::Path & path)
 }
 
 void OmniPidPursuitController::setSpeedLimit(
-  const double & /*speed_limit*/, const bool & /*percentage*/)
+  const double & speed_limit, const bool & percentage)
 {
+  std::lock_guard<std::mutex> guard(mutex_);
+  if (turn_then_drive_) {
+    const double cap = ground_settings_.max_drive_speed;
+    // Nav2 uses zero to remove a speed restriction.
+    ground_speed_limit_ = speed_limit == 0.0 ? cap :
+      std::clamp(percentage ? cap * speed_limit / 100.0 : speed_limit, 0.0, cap);
+    return;
+  }
   RCLCPP_WARN(logger_, "Speed limit is not implemented in this controller.");
 }
 
@@ -353,7 +489,9 @@ nav_msgs::msg::Path OmniPidPursuitController::transformGlobalPlan(
     stamped_pose.header.frame_id = global_plan_.header.frame_id;
     stamped_pose.header.stamp = robot_pose.header.stamp;
     stamped_pose.pose = global_plan_pose.pose;
-    transformPose(costmap_ros_->getBaseFrameID(), stamped_pose, transformed_pose);
+    if (!transformPose(costmap_ros_->getBaseFrameID(), stamped_pose, transformed_pose)) {
+      throw nav2_core::PlannerException("Cannot transform path point to robot frame");
+    }
     transformed_pose.pose.position.z = 0.0;
     return transformed_pose;
   };
@@ -490,6 +628,9 @@ bool OmniPidPursuitController::isCollisionDetected(const nav_msgs::msg::Path & p
     const auto & pose = pose_stamped.pose;
     unsigned int mx, my;
     if (!costmap->worldToMap(pose.position.x, pose.position.y, mx, my)) {
+      if (turn_then_drive_) {
+        return true;
+      }
       continue;  // 采样点超出代价地图边界 → 跳过（不是安全区域，但不直接报碰撞）
     }
 
@@ -732,6 +873,13 @@ rcl_interfaces::msg::SetParametersResult OmniPidPursuitController::dynamicParame
   for (const auto & parameter : parameters) {
     const auto & type = parameter.get_type();
     const auto & name = parameter.get_name();
+
+    if ((turn_then_drive_ && name.rfind(plugin_name_ + ".", 0) == 0) ||
+        name == plugin_name_ + ".turn_then_drive") {
+      result.successful = false;
+      result.reason = "Restart the controller to change turn_then_drive settings";
+      return result;
+    }
 
     if (type == ParameterType::PARAMETER_DOUBLE) {
       if (name == plugin_name_ + ".translation_kp") {

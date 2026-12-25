@@ -9,8 +9,8 @@ serial_bridge — Nav2 cmd_vel → 串口 → Arduino
         L-500 R-500\n  → 两轮全速后退
         L0 R0\n        → 停车
 
-硬件连接：
-  上位机 USB (/dev/ttyACM0 等) → Arduino Serial2 (Pin16/17)
+默认使用实车原有的文本格式。仅当明确使用仓库 robot_control.ino 的
+Serial 二进制接收器时指定 -p wire_format:=binary，Serial2 用于遥控器。
 
 运行方式：
   python3 serial_bridge.py
@@ -19,8 +19,11 @@ serial_bridge — Nav2 cmd_vel → 串口 → Arduino
 """
 
 import glob
+import math
+import struct
 import subprocess
 import threading
+import time
 
 import rclpy
 from rclpy.node import Node
@@ -34,6 +37,21 @@ def _auto_detect_port() -> str:
     return candidates[0] if candidates else "/dev/ttyUSB0"
 
 
+def encode_wheels(left: int, right: int, wire_format: str) -> bytes:
+    if wire_format == "text":
+        return f"L{left} R{right}\n".encode("ascii")
+    if wire_format != "binary":
+        raise ValueError("wire_format must be text or binary")
+    # robot_control.ino: signed big-endian wheel speeds, CRC8 over payload only.
+    payload = struct.pack(">hh", left, right)
+    crc = 0
+    for byte in payload:
+        crc ^= byte
+        for _ in range(8):
+            crc = ((crc << 1) ^ (0x07 if crc & 0x80 else 0)) & 0xff
+    return b"\xaa\x55" + payload + bytes([crc])
+
+
 class SerialBridge(Node):
     def __init__(self):
         super().__init__("serial_bridge")
@@ -44,17 +62,26 @@ class SerialBridge(Node):
         self.declare_parameter("wheel_base",   0.30)      # 左右轮距（米）
         self.declare_parameter("max_speed",    500)       # 最大速度（mm/s）
         self.declare_parameter("namespace",    "")        # 空字符串 → 订阅 /cmd_vel
+        self.declare_parameter("wire_format", "text")
+        self.declare_parameter("cmd_timeout", 0.20)  # 秒，自最近一次收到速度算起
 
         self.port_param = self.get_parameter("serial_port").value
         self.baudrate   = self.get_parameter("baudrate").value
         self.wheel_base = self.get_parameter("wheel_base").value
         self.max_mms    = self.get_parameter("max_speed").value
         ns              = self.get_parameter("namespace").value
+        self.wire_format = self.get_parameter("wire_format").value
+        self.cmd_timeout = self.get_parameter("cmd_timeout").value
+        if not math.isfinite(self.cmd_timeout) or self.cmd_timeout <= 0:
+            raise ValueError("cmd_timeout must be finite and positive")
+        if not 0 < self.max_mms <= 32767 or not math.isfinite(self.wheel_base) or self.wheel_base <= 0:
+            raise ValueError("Invalid max_speed or wheel_base")
+        self._zero = encode_wheels(0, 0, self.wire_format)
 
         self._stop = threading.Event()
         self._wake = threading.Condition()
         self._connected = False
-        self._pending: bytes | None = None
+        self._pending: tuple[float, bytes] | None = None
 
         cmd_vel_topic = f"/{ns}/cmd_vel" if ns else "/cmd_vel"
         self.create_subscription(Twist, cmd_vel_topic, self._on_cmd_vel, 1)
@@ -66,6 +93,9 @@ class SerialBridge(Node):
     def _on_cmd_vel(self, msg: Twist):
         vx = msg.linear.x    # 前进速度 m/s
         wz = msg.angular.z   # 转向角速度 rad/s
+        # 地面单目标导航只执行纯旋转或纯平移。异常混合指令一律停车。
+        if not math.isfinite(vx) or not math.isfinite(wz) or (abs(vx) > 1e-6 and abs(wz) > 1e-6):
+            vx = wz = 0.0
 
         # 差速轮换算：m/s → mm/s，钳位到 ±max_mms
         left_mms  = int(max(-self.max_mms,
@@ -80,12 +110,12 @@ class SerialBridge(Node):
         if 0 < abs(right_mms) < DEAD_ZONE:
             right_mms = 0
 
-        line = f"L{left_mms} R{right_mms}\n"
+        frame = encode_wheels(left_mms, right_mms, self.wire_format)
 
         # 仅保留最新待发指令，不在 ROS 回调中等待串口或回传。
         with self._wake:
             if self._connected:
-                self._pending = line.encode("ascii")
+                self._pending = (time.monotonic() + self.cmd_timeout, frame)
                 self._wake.notify()
 
     def _disconnect(self):
@@ -122,7 +152,7 @@ class SerialBridge(Node):
         ) as ser:
             ser.reset_input_buffer()
             ser.reset_output_buffer()
-            self.get_logger().info(f"串口已连接：{port} @ {self.baudrate} baud")
+            self.get_logger().info(f"串口已连接：{port} @ {self.baudrate} baud ({self.wire_format})")
             with self._wake:
                 if self._stop.is_set():
                     return
@@ -131,19 +161,35 @@ class SerialBridge(Node):
             reader = threading.Thread(target=self._read_echo, args=(ser,), name="serial-rx")
             reader.start()
             try:
-                while True:
-                    with self._wake:
-                        self._wake.wait_for(lambda: not self._connected or self._pending is not None)
-                        if not self._connected:
-                            return
-                        frame, self._pending = self._pending, None
-
-                    # 写入期间释放锁，允许新指令覆盖尚未发送的旧指令。
-                    if ser.write(frame) != len(frame):
-                        raise serial.SerialException("串口写入不完整")
+                self._write_commands(ser)
             finally:
                 self._disconnect()
                 reader.join()  # 等本次连接的读线程退出后再关闭串口
+
+    def _write_commands(self, ser):
+        deadline = None
+        while True:
+            with self._wake:
+                timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
+                self._wake.wait_for(
+                    lambda: not self._connected or self._pending is not None, timeout=timeout)
+                closing = not self._connected
+                if closing and deadline is None:
+                    return
+                pending, self._pending = self._pending, None
+
+            # Never replay a stale frame. On silence or shutdown, send zero once
+            # if the port is still writable. A broken link needs the MCU watchdog.
+            frame = self._zero
+            deadline = None
+            if pending is not None and not closing:
+                expires, data = pending
+                if time.monotonic() < expires and data != self._zero:
+                    frame, deadline = data, expires
+            if ser.write(frame) != len(frame):
+                raise serial.SerialException("串口写入不完整")
+            if closing:
+                return
 
     def _read_echo(self, ser):
         pending = bytearray()

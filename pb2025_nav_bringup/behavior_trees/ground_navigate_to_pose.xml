@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<root BTCPP_format="3" main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <!-- On failure halt the whole pipeline before waiting. Keep obstacle
+         observations and the original goal. Never request a holonomic backup. -->
+    <RecoveryNode name="GroundNavigation" number_of_retries="3">
+      <PipelineSequence name="NavigateWithReplanning">
+        <RateController hz="3.0">
+          <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+        </RateController>
+        <FollowPath path="{path}" controller_id="FollowPath"/>
+      </PipelineSequence>
+      <ReactiveFallback name="WaitOrNewGoal">
+        <GoalUpdated/>
+        <Wait wait_duration="1"/>
+      </ReactiveFallback>
+    </RecoveryNode>
+  </BehaviorTree>
+</root>
