@@ -36,6 +36,7 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -Werror -pedantic -Iinclude test/test_ground_motion.cpp -o /tmp/ground-test
           /tmp/ground-test | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Build controller and install navigation configuration
+        id: build
         run: |
           source /opt/ros/humble/setup.bash
           colcon build --base-paths pb_omni_pid_pursuit_controller pb2025_nav_bringup \
@@ -46,7 +47,18 @@ jobs:
           if test -e /tmp/build.log; then
             grep -iE 'error:|CMake Error|not found|FAILED' /tmp/build.log | head -25 >> "$GITHUB_STEP_SUMMARY" || true
           fi
+      - name: Serial bridge without hardware
+        env:
+          ROS_DOMAIN_ID: '93'
+        run: |
+          source /opt/ros/humble/setup.bash
+          if ! python3 -u test/ground_serial.py > /tmp/serial.log 2>&1; then
+            tail -12 /tmp/serial.log | while read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
+          grep -E '^Stop frame|^Serial mapping' /tmp/serial.log | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Navigate around a box with one goal and a synthetic base
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           ROS_DOMAIN_ID: '93'
         run: |

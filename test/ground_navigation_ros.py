@@ -43,7 +43,10 @@ def parameters():
     for key in ('default_nav_to_pose_bt_xml', 'default_nav_through_poses_bt_xml'):
         bt[key] = bt[key].replace('$(find-pkg-share pb2025_nav_bringup)', str(SHARE))
     cfg['behavior_server'] = {'ros__parameters': {
-        'behavior_plugins': ['wait'], 'wait': {'plugin': 'nav2_behaviors/Wait'},
+        # Humble also loads the unused multi-goal tree at activation. It
+        # requires a backup server even when only NavigateToPose is sent.
+        'behavior_plugins': ['wait', 'backup'], 'wait': {'plugin': 'nav2_behaviors/Wait'},
+        'backup': {'plugin': 'nav2_behaviors/BackUp'},
         'robot_base_frame': 'base_footprint', 'global_frame': 'odom'}}
     return cfg
 
