@@ -81,3 +81,4 @@ jobs:
           fi
           grep -E '^at |^Nav2 result|^Active:' /tmp/nav.log | tee -a "$GITHUB_STEP_SUMMARY"
           echo "::notice::$(grep '^Nav2 result' /tmp/nav.log)"
+          echo "::notice::$(grep '^Actions turns=' /tmp/nav.log) $(grep '^Trace ' /tmp/nav.log)"

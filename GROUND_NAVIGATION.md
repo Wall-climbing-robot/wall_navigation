@@ -23,7 +23,7 @@ ros2 launch pb2025_nav_bringup rm_navigation_reality_launch.py world:=YOUR_MAP s
 
 串口脚本仍须单独启动。先确认车上没有另一个写串口的进程。选择与实际固件匹配的格式，不能同时启动两份。由你们现有系统接收文本时，在仓库根目录执行 `python3 src/serial_bridge/serial_bridge.py`。若明确直连仓库中 `robot_control.ino` 的 `Serial` 二进制解码器，改用 `python3 src/serial_bridge/serial_bridge.py --ros-args -p wire_format:=binary`。可用 `-p serial_port:=/dev/ttyACM0` 指定实际端口。默认仍是文本，脚本不会自动试发不同协议。
 
-在固定台架、轮子离地且能独立急停的条件下先核对正反转、左右轮、零速刹车与失联行为。确认无误后才在空旷地面限速验证。RViz 里先用 2D Pose Estimate 确认初始位置和朝向，再设置一次 Nav2 Goal。默认以位置到达为准，沿用约 10 cm 的位置容差，不强求终点朝向。
+在固定台架、轮子离地且能独立急停的条件下先核对正反转、左右轮、零速刹车与失联行为。确认无误后才在空旷地面限速验证。RViz 里先用 2D Pose Estimate 确认初始位置和朝向，再设置一次 Nav2 Goal。地面规划插件沿用 Theta* 并检查末段，补齐路径到原始目标。到达判定采用 8 cm 位置容差，不强求终点朝向。云端测试另外核对停车位置到原始目标的距离不超过 10 cm。
 
 ## 核心设置
 

@@ -41,6 +41,9 @@ def parameters():
         del params['intensity_voxel_layer']
         params['static_layer']['map_topic'] = '/map'
     bt = cfg['bt_navigator']['ros__parameters']
+    # Allow DDS discovery on a cold container. This is the startup service
+    # deadline, not the action timeout, tolerances or controller frequency.
+    bt['wait_for_service_timeout'] = 8000
     for key in ('default_nav_to_pose_bt_xml', 'default_nav_through_poses_bt_xml'):
         bt[key] = bt[key].replace('$(find-pkg-share pb2025_nav_bringup)', str(SHARE))
     cfg['behavior_server'] = {'ros__parameters': {
@@ -70,6 +73,7 @@ class Harness:
         self.max_y = 0.
         self.min_clearance = 999.
         self.states = []
+        self.trace = []
         self.command_counts = [0, 0]
         self.static = StaticTransformBroadcaster(self.node)
         self.dynamic = TransformBroadcaster(self.node)
@@ -134,6 +138,8 @@ class Harness:
         self.x += self.v * dt * math.cos(self.yaw)
         self.y += self.v * dt * math.sin(self.yaw)
         self.yaw += self.w * dt * SIGN
+        if not self.trace or math.hypot(self.x - self.trace[-1][0], self.y - self.trace[-1][1]) > .10:
+            self.trace.append((self.x, self.y))
         if not self.box_present and self.x >= -1.05:
             self.box_present = True
             self.send_map()
@@ -169,7 +175,7 @@ class Harness:
             req = ChangeState.Request()
             req.transition.id = tid
             future = client.call_async(req)
-            self.wait(future.done, 15, name + ' transition timeout')
+            self.wait(future.done, 25, name + ' transition timeout')
             assert future.result().success, (name, tid)
         print('Active:', name, flush=True)
 
@@ -188,6 +194,8 @@ class Harness:
         result = request.result().get_result_async()
         self.wait(result.done, 75, 'goal not reached')
         self.wait(lambda: self.v == self.w == 0.0, 2, 'stop at goal')
+        print('Trace ' + ' '.join(f'{x:.2f},{y:.2f}' for x, y in self.trace + [(self.x, self.y)]))
+        print(f'Actions turns={self.actions.count("turn")}, drives={self.actions.count("drive")}')
         print(f'Nav2 result={result.result().status}, late_box={LATE_BOX}, final={self.x:.3f},{self.y:.3f}, '
               f'plans={self.plan_count}, max lateral distance={self.max_y:.3f}, '
               f'min center-to-box={self.min_clearance:.3f}, commands={self.command_counts}', flush=True)
@@ -200,8 +208,8 @@ class Harness:
 
 
 def main():
-    if os.getenv('ROS_LOCALHOST_ONLY') != '1' or os.getenv('ROS_DOMAIN_ID') not in ('93', '94'):
-        raise RuntimeError('Requires isolated CI ROS domain 93 or 94 with no hardware')
+    if os.getenv('ROS_LOCALHOST_ONLY') != '1' or os.getenv('ROS_DOMAIN_ID') != '93':
+        raise RuntimeError('Requires isolated CI ROS domain 93 with no hardware')
     rclpy.init()
     base = Harness()
     servers = [

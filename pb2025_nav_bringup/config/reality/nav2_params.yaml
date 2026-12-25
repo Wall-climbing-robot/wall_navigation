@@ -355,7 +355,7 @@ controller_server:
     general_goal_checker:
       stateful: True
       plugin: "nav2_controller::SimpleGoalChecker"
-      xy_goal_tolerance: 0.10           # 原0.15 → 0.10，精度提高
+      xy_goal_tolerance: 0.08           # 车身进入 8 cm 范围后请求停车，另验收最终位置
       yaw_goal_tolerance: 6.28
     FollowPath:
       plugin: "pb_omni_pid_pursuit_controller::OmniPidPursuitController"
