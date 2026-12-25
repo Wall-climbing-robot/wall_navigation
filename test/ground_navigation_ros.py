@@ -27,6 +27,7 @@ from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 SHARE = pathlib.Path(get_package_share_directory('pb2025_nav_bringup'))
 CONFIG = yaml.safe_load((SHARE / 'config/reality/nav2_params.yaml').read_text())
 SIGN = CONFIG['controller_server']['ros__parameters']['FollowPath']['turn_sign']
+LATE_BOX = os.getenv('LATE_BOX') == '1'
 
 
 def parameters():
@@ -64,6 +65,8 @@ class Harness:
         self.last = time.monotonic()
         self.actions = []
         self.plan_count = 0
+        self.box_present = not LATE_BOX
+        self.saw_direct = self.saw_detour = False
         self.max_y = 0.
         self.min_clearance = 999.
         self.states = []
@@ -93,12 +96,17 @@ class Harness:
         grid.info.resolution = .05
         grid.info.origin.position.x = grid.info.origin.position.y = -3.
         grid.info.origin.orientation.w = 1.
-        grid.data = [100 if 56 <= x < 64 and 54 <= y < 66 else 0
+        grid.data = [100 if self.box_present and 56 <= x < 64 and 54 <= y < 66 else 0
                      for y in range(120) for x in range(120)]
         self.grid.publish(grid)
 
     def on_plan(self, path):
         if path.poses:
+            end = path.poses[-1].pose.position
+            assert math.hypot(end.x - 1.25, end.y) < 1e-5, 'path misses requested goal'
+            lateral = max(abs(p.pose.position.y) for p in path.poses)
+            self.saw_direct |= lateral < .08
+            self.saw_detour |= lateral > .49
             self.plan_count += 1
 
     def command(self, msg, stage):
@@ -126,6 +134,10 @@ class Harness:
         self.x += self.v * dt * math.cos(self.yaw)
         self.y += self.v * dt * math.sin(self.yaw)
         self.yaw += self.w * dt * SIGN
+        if not self.box_present and self.x >= -1.05:
+            self.box_present = True
+            self.send_map()
+            print('Obstacle added after first 20 cm of motion', flush=True)
         self.max_y = max(self.max_y, abs(self.y))
         self.min_clearance = min(self.min_clearance,
                                  math.hypot(max(0., abs(self.x) - .2), max(0., abs(self.y) - .3)))
@@ -176,18 +188,20 @@ class Harness:
         result = request.result().get_result_async()
         self.wait(result.done, 75, 'goal not reached')
         self.wait(lambda: self.v == self.w == 0.0, 2, 'stop at goal')
-        print(f'Nav2 result={result.result().status}, final={self.x:.3f},{self.y:.3f}, '
+        print(f'Nav2 result={result.result().status}, late_box={LATE_BOX}, final={self.x:.3f},{self.y:.3f}, '
               f'plans={self.plan_count}, max lateral distance={self.max_y:.3f}, '
               f'min center-to-box={self.min_clearance:.3f}, commands={self.command_counts}', flush=True)
         assert result.result().status == GoalStatus.STATUS_SUCCEEDED
         assert self.actions[:2] == ['turn', 'drive'] and self.actions.count('turn') >= 2
         assert self.plan_count > 1 and all(self.command_counts)
-        assert self.max_y > .49 and math.hypot(self.x - 1.25, self.y) < .15
+        assert self.saw_detour and self.max_y > .49
+        assert not LATE_BOX or self.saw_direct
+        assert math.hypot(self.x - 1.25, self.y) <= .10
 
 
 def main():
-    if os.getenv('ROS_LOCALHOST_ONLY') != '1' or os.getenv('ROS_DOMAIN_ID') != '93':
-        raise RuntimeError('Requires isolated CI ROS domain 93 with no hardware')
+    if os.getenv('ROS_LOCALHOST_ONLY') != '1' or os.getenv('ROS_DOMAIN_ID') not in ('93', '94'):
+        raise RuntimeError('Requires isolated CI ROS domain 93 or 94 with no hardware')
     rclpy.init()
     base = Harness()
     servers = [

@@ -516,7 +516,7 @@ planner_server:
     expected_planner_frequency: 10.0
     planner_plugins: ["GridBased"]
     GridBased:
-      plugin: "nav2_theta_star_planner/ThetaStarPlanner" # In Iron and older versions, "/" was used instead of "::"
+      plugin: "pb_omni_pid_pursuit_controller::GroundThetaStar"
       how_many_corners: 8
       w_euc_cost: 1.0
       w_traversal_cost: 10.0

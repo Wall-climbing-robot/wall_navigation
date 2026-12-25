@@ -9,6 +9,10 @@ concurrency:
   cancel-in-progress: true
 jobs:
   humble:
+    strategy:
+      fail-fast: false
+      matrix:
+        late_box: ['0', '1']
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     container: ros:humble-ros-base-jammy
@@ -45,6 +49,7 @@ jobs:
         if: failure()
         run: |
           if test -e /tmp/build.log; then
+            grep -iE 'error:|CMake Error|not found|FAILED' /tmp/build.log | head -7 | cut -c1-250 | while read -r line; do echo "::error::$line"; done
             grep -iE 'error:|CMake Error|not found|FAILED' /tmp/build.log | head -25 >> "$GITHUB_STEP_SUMMARY" || true
           fi
       - name: Serial bridge without hardware
@@ -62,6 +67,7 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           ROS_DOMAIN_ID: '93'
+          LATE_BOX: ${{ matrix.late_box }}
         run: |
           source /opt/ros/humble/setup.bash
           source install/setup.bash
