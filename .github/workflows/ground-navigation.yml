@@ -19,7 +19,7 @@ jobs:
       ROS_LOCALHOST_ONLY: '1'
       DEBIAN_FRONTEND: noninteractive
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - name: Install ROS 2 and test dependencies
@@ -46,3 +46,18 @@ jobs:
           if test -e /tmp/build.log; then
             grep -iE 'error:|CMake Error|not found|FAILED' /tmp/build.log | head -25 >> "$GITHUB_STEP_SUMMARY" || true
           fi
+      - name: Navigate around a box with one goal and a synthetic base
+        env:
+          ROS_DOMAIN_ID: '93'
+        run: |
+          source /opt/ros/humble/setup.bash
+          source install/setup.bash
+          if ! timeout 180s python3 -u test/ground_navigation_ros.py > /tmp/nav.log 2>&1; then
+            tail -80 /tmp/nav.log
+            grep -Ei 'exception|error|fatal|failed|not found|invalid|blocked|at .*yaw=|Nav2 result' /tmp/nav.log | tail -12 | cut -c1-260 | while read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
+          grep -E '^at |^Nav2 result|^Active:' /tmp/nav.log | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "::notice::$(grep '^Nav2 result' /tmp/nav.log)"
