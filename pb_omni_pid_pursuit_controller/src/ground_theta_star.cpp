@@ -72,6 +72,11 @@ public:
         legs.push_back(bend);
       }
     }
+    // A straight connection that already meets the configured margin has
+    // no intermediate bend. Extra bend allowance must not reject a corridor.
+    if (legs.size() < 2 && clear.leg(here, yaw, end, margin_)) {
+      legs.push_back(end);
+    }
     if (legs.size() < 2) {
       // Prefer a trackable bend. The vehicle can finish the preceding leg
       // short of its waypoint, so reserve that positional error outside the

@@ -177,6 +177,8 @@ class Harness:
         if not self.trace or math.hypot(self.x - self.trace[-1][0], self.y - self.trace[-1][1]) > .10:
             self.trace.append((self.x, self.y))
         if not self.box_present and self.x >= (-.48 if CORRIDOR else -1.05):
+            if CORRIDOR:
+                assert abs(self.y) < .10 and self.saw_direct, 'robot never entered the corridor'
             self.box_present = True
             self.send_map()
             print('Obstacle added during navigation', self.x, flush=True)
