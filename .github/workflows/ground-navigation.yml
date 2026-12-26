@@ -54,7 +54,7 @@ jobs:
         run: |
           source /opt/ros/humble/setup.bash
           colcon build --base-paths pb_omni_pid_pursuit_controller pb2025_nav_bringup \
-            --event-handlers console_direct+ --cmake-args -DBUILD_TESTING=OFF 2>&1 | tee /tmp/build.log
+            --event-handlers console_direct+ --cmake-args -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release 2>&1 | tee /tmp/build.log
       - name: Report build diagnostics
         if: failure()
         run: |
@@ -103,7 +103,7 @@ jobs:
           echo "Scenario $SCENARIO: $((REPEATS-failures)) / $REPEATS passed" | tee -a "$GITHUB_STEP_SUMMARY"
           # Preserve all failures for triage even if the arrival-rate target was met.
           test "$failures" -eq 0
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: ground-${{ matrix.scenario }}

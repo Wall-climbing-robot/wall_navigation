@@ -16,7 +16,8 @@ import yaml
 from action_msgs.msg import GoalStatus
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import PoseStamped, TransformStamped, Twist
-from lifecycle_msgs.srv import ChangeState
+from lifecycle_msgs.srv import ChangeState, GetState
+from lifecycle_msgs.msg import State
 from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from rclpy.action import ActionClient
@@ -227,13 +228,37 @@ class Harness:
 
     def activate(self, name):
         client = self.node.create_client(ChangeState, '/' + name + '/change_state')
+        state = self.node.create_client(GetState, '/' + name + '/get_state')
         self.wait(client.service_is_ready, 15, name + ' missing')
-        for tid in (1, 3):
+        self.wait(state.service_is_ready, 15, name + ' state service missing')
+        # DDS discovery of the reply reader may lag the request writer on
+        # a cold runner. Confirm a complete round trip before changing state.
+        def current():
+            for _ in range(3):
+                response = state.call_async(GetState.Request())
+                try:
+                    self.wait(response.done, 3, name + ' get_state')
+                except TimeoutError:
+                    response.cancel()
+                    continue
+                return response.result().current_state.id
+            raise TimeoutError(name + ' get_state unreachable')
+
+        assert current() == State.PRIMARY_STATE_UNCONFIGURED
+        for tid, expected in ((1, State.PRIMARY_STATE_INACTIVE), (3, State.PRIMARY_STATE_ACTIVE)):
             req = ChangeState.Request()
             req.transition.id = tid
             future = client.call_async(req)
-            self.wait(future.done, 25, name + ' transition timeout')
-            assert future.result().success, (name, tid)
+            try:
+                self.wait(future.done, 25, name + ' transition timeout')
+            except TimeoutError:
+                future.cancel()
+                print('Lost transition reply; querying actual state:', name, tid, flush=True)
+            else:
+                assert future.result().success, (name, tid)
+            assert current() == expected, (name, tid, 'unexpected lifecycle state')
+        self.node.destroy_client(state)
+        self.node.destroy_client(client)
         print('Active:', name, flush=True)
 
     def navigate(self):

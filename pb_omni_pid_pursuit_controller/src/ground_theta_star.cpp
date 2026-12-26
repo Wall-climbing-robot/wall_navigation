@@ -53,7 +53,6 @@ public:
       points.push_back({p.pose.position.x, p.pose.position.y});
     }
     // Use the exact original goal even when Theta* stops before the cell edge.
-    const ground::Route<nav2_costmap_2d::Costmap2D> route(*map, body_, margin_);
     const ground::Point here{a.x, a.y}, end{b.x, b.y};
     // A grid aligned to a moving start can shift a bend at each 3 Hz update.
     // Keep the outstanding bends only while every remaining motion is clear.
@@ -73,7 +72,18 @@ public:
         legs.push_back(bend);
       }
     }
-    if (legs.size() < 2) legs = route.plan(here, yaw, end, points);
+    if (legs.size() < 2) {
+      // Prefer a trackable bend. The vehicle can finish the preceding leg
+      // short of its waypoint, so reserve that positional error outside the
+      // planning margin. Recheck narrow routes without this preference if
+      // needed, never below the configured planning clearance.
+      const ground::Route<nav2_costmap_2d::Costmap2D> preferred(*map, body_, margin_ + 0.05);
+      legs = preferred.plan(here, yaw, end, points);
+      if (legs.empty()) {
+        const ground::Route<nav2_costmap_2d::Costmap2D> route(*map, body_, margin_);
+        legs = route.plan(here, yaw, end, points);
+      }
+    }
     pending_.clear();
     if (legs.empty()) {
       throw nav2_core::PlannerException("No verified straight and turn sequence");
