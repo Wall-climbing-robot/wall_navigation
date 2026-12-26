@@ -175,6 +175,14 @@ def generate_launch_description():
         }.items(),
     )
 
+    ground_guard = Node(
+        package="pb2025_nav_bringup",
+        executable="ground_guard.py",
+        name="ground_guard",
+        output="screen",
+        parameters=[configured_params],
+    )
+
     bringup_cmd = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(launch_dir, "bringup_launch.py")),
         launch_arguments={
@@ -182,6 +190,7 @@ def generate_launch_description():
             "slam": slam,
             "map": map_yaml_file,
             "prior_pcd_file": prior_pcd_file,
+            "velocity_output": "ground_cmd",
             "use_sim_time": use_sim_time,
             "params_file": params_file,
             "autostart": autostart,
@@ -196,6 +205,7 @@ def generate_launch_description():
             "namespace": namespace,
             "use_sim_time": use_sim_time,
             "joy_config_file": params_file,
+            "joy_vel": "ground_cmd",
         }.items(),
     )
 
@@ -219,6 +229,7 @@ def generate_launch_description():
     # Add the actions to launch all of the navigation nodes
     ld.add_action(start_robot_state_publisher_cmd)
     ld.add_action(start_livox_ros_driver2_node)
+    ld.add_action(ground_guard)
     ld.add_action(bringup_cmd)
     ld.add_action(joy_teleop_cmd)
     ld.add_action(rviz_cmd)

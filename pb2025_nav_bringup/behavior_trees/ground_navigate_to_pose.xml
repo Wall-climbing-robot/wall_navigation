@@ -3,16 +3,24 @@
   <BehaviorTree ID="MainTree">
     <!-- On failure halt the whole pipeline before waiting. Keep obstacle
          observations and the original goal. Never request a holonomic backup. -->
-    <RecoveryNode name="GroundNavigation" number_of_retries="3">
-      <PipelineSequence name="NavigateWithReplanning">
-        <RateController hz="3.0">
-          <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
-        </RateController>
-        <FollowPath path="{path}" controller_id="FollowPath"/>
-      </PipelineSequence>
-      <ReactiveFallback name="WaitOrNewGoal">
+    <RecoveryNode name="GroundNavigation" number_of_retries="1">
+      <RecoveryNode name="RetryInPlace" number_of_retries="1">
+        <PipelineSequence name="NavigateWithReplanning">
+          <RateController hz="3.0">
+            <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+          </RateController>
+          <FollowPath path="{path}" controller_id="FollowPath"/>
+        </PipelineSequence>
+        <ReactiveFallback>
+          <GoalUpdated/>
+          <Wait wait_duration="1"/>
+        </ReactiveFallback>
+      </RecoveryNode>
+      <ReactiveFallback name="RetreatOrNewGoal">
         <GoalUpdated/>
-        <Wait wait_duration="1"/>
+        <!-- The guard can refuse a retreat. 2 m is an upper bound. -->
+        <BackUp server_name="ground_retreat" backup_dist="-2.0"
+                backup_speed="0.08" time_allowance="35.0"/>
       </ReactiveFallback>
     </RecoveryNode>
   </BehaviorTree>

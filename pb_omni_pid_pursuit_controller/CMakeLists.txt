@@ -14,6 +14,7 @@ ament_auto_find_build_dependencies()
 ament_auto_add_library(${PROJECT_NAME} SHARED
   src/omni_pid_pursuit_controller.cpp
   src/ground_theta_star.cpp
+  src/ground_goal_checker.cpp
   src/pid.cpp
 )
 

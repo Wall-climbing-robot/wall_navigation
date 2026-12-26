@@ -31,6 +31,7 @@ def generate_launch_description():
 
     namespace = LaunchConfiguration("namespace")
     use_sim_time = LaunchConfiguration("use_sim_time")
+    velocity_output = LaunchConfiguration("velocity_output", default="cmd_vel")
     autostart = LaunchConfiguration("autostart")
     params_file = LaunchConfiguration("params_file")
     use_composition = LaunchConfiguration("use_composition")
@@ -204,6 +205,7 @@ def generate_launch_description():
                 package="nav2_behaviors",
                 executable="behavior_server",
                 name="behavior_server",
+                remappings=[("cmd_vel", velocity_output)],
                 output="screen",
                 respawn=use_respawn,
                 respawn_delay=2.0,
@@ -244,7 +246,7 @@ def generate_launch_description():
                 arguments=["--ros-args", "--log-level", log_level],
                 remappings=[
                     ("cmd_vel", "cmd_vel_controller"),  # remap input
-                    ("cmd_vel_smoothed", "cmd_vel"),  # remap output
+                    ("cmd_vel_smoothed", velocity_output),
                 ],
             ),
             Node(
@@ -307,6 +309,7 @@ def generate_launch_description():
                 package="nav2_behaviors",
                 plugin="behavior_server::BehaviorServer",
                 name="behavior_server",
+                remappings=[("cmd_vel", velocity_output)],
                 parameters=[configured_params],
             ),
             ComposableNode(
@@ -328,7 +331,7 @@ def generate_launch_description():
                 parameters=[configured_params],
                 remappings=[
                     ("cmd_vel", "cmd_vel_controller"),  # remap input
-                    ("cmd_vel_smoothed", "cmd_vel"),  # remap output
+                    ("cmd_vel_smoothed", velocity_output),
                 ],
             ),
             ComposableNode(

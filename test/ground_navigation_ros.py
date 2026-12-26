@@ -1,7 +1,7 @@
 """ROS 2 Humble integration test. Only synthetic TF, odometry and a grid map.
 
 Run on an isolated ROS domain with no hardware. Use production Nav2 plugins,
-BT, controller settings and velocity smoother. No serial devices are opened.
+BT, controller settings and velocity smoother. A private pseudo-terminal connects the bridge to a synthetic base.
 """
 import math
 import os
@@ -22,19 +22,28 @@ from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from rclpy.action import ActionClient
 from rclpy.qos import QoSProfile, DurabilityPolicy
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
+from sensor_msgs.msg import PointCloud2, PointField
+from virtual_ground import SerialPlant, footprint_gap, synthetic_scan
 
 
 SHARE = pathlib.Path(get_package_share_directory('pb2025_nav_bringup'))
 CONFIG = yaml.safe_load((SHARE / 'config/reality/nav2_params.yaml').read_text())
-SIGN = CONFIG['controller_server']['ros__parameters']['FollowPath']['turn_sign']
-LATE_BOX = os.getenv('LATE_BOX') == '1'
+SCENARIO = os.getenv('SCENARIO', 'box')
+CORRIDOR = SCENARIO in ('retreat', 'blind', 'rear_block', 'cancel')
+LATE_BOX = SCENARIO != 'box'
+EXPECT_STOP = SCENARIO in ('blind', 'rear_block', 'cancel')
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+TRIAL = int(os.getenv('GROUND_TRIAL', '0'))
+if not 0 <= TRIAL < 20:
+    raise ValueError('GROUND_TRIAL must be in [0, 19]')
 
 
 def parameters():
     # Replace physical sensors only. Use a static obstacle map with a known origin.
     cfg = {key: CONFIG[key] for key in (
         'controller_server', 'velocity_smoother', 'planner_server', 'bt_navigator',
-        'local_costmap', 'global_costmap')}
+        'local_costmap', 'global_costmap', 'ground_guard')}
+    cfg['ground_guard']['ros__parameters']['rear_coverage_verified'] = True
     for key in ('local_costmap', 'global_costmap'):
         params = cfg[key][key]['ros__parameters']
         params['plugins'] = ['static_layer', 'inflation_layer']
@@ -63,7 +72,18 @@ def rotation(q, yaw):
 class Harness:
     def __init__(self):
         self.node = rclpy.create_node('ground_navigation_synthetic_base')
-        self.x, self.y, self.yaw = -1.25, 0.0, math.pi / 2
+        self.x, self.y, self.yaw = (-1.65 if CORRIDOR else -1.25), 0.0, math.pi / 2
+        self.yaw += (TRIAL % 5) * .035
+        self.base = SerialPlant(skew=(.001 if CORRIDOR else .003) * (-1 if TRIAL % 2 else 1),
+                                delay=.04 + (TRIAL % 4)*.008, braking=.9 - (TRIAL % 5)*.045)
+        self.rear_block = False
+        self.lost_at = None
+        self.csv = open(f'/tmp/trajectory-{TRIAL}.csv', 'w', encoding='utf-8')
+        self.csv.write('timestamp,x,y,yaw,cmd_v,cmd_w,plant_v,plant_w,min_gap,plans,serial_frames\n')
+        self.last_scan = 0.
+        self.boxes = []
+        self.reverse_start = None
+        self.rear_added_at = None
         self.v, self.w = 0., 0.
         self.last = time.monotonic()
         self.actions = []
@@ -84,6 +104,7 @@ class Harness:
         t.transform.rotation.w = 1.
         self.static.sendTransform(t)
         self.odom = self.node.create_publisher(Odometry, '/lidar_odometry', 10)
+        self.cloud = self.node.create_publisher(PointCloud2, '/livox/lidar/pointcloud', 2)
         self.grid = self.node.create_publisher(
             OccupancyGrid, '/map', QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.node.create_subscription(Twist, '/cmd_vel', lambda m: self.command(m, 1), 10)
@@ -100,8 +121,14 @@ class Harness:
         grid.info.resolution = .05
         grid.info.origin.position.x = grid.info.origin.position.y = -3.
         grid.info.origin.orientation.w = 1.
-        grid.data = [100 if self.box_present and 56 <= x < 64 and 54 <= y < 66 else 0
-                     for y in range(120) for x in range(120)]
+        self.boxes = [(-1., .30, .75, .45), (-1., -.45, .75, -.30)] if CORRIDOR else []
+        if self.box_present:
+            self.boxes.append((.20 if CORRIDOR else -.20, -.30, .20 if not CORRIDOR else .4, .30))
+        if self.rear_block:
+            self.boxes.append((self.x-.53, -.12, self.x-.43, .12))
+        grid.data = [100 if any(a <= -3+(i+.5)*.05 < d and b <= -3+(j+.5)*.05 < e
+                                for a, b, d, e in self.boxes) else 0
+                     for j in range(120) for i in range(120)]
         self.grid.publish(grid)
 
     def on_plan(self, path):
@@ -116,13 +143,14 @@ class Harness:
     def command(self, msg, stage):
         v, w = msg.linear.x, msg.angular.z
         assert math.isfinite(v) and math.isfinite(w)
-        assert -1e-6 <= v <= .300001 and abs(w) <= 1.000001 and abs(msg.linear.y) < 1e-6
+        assert (-.081 if stage and CORRIDOR else -1e-6) <= v <= .300001 and abs(w) <= 1.000001 and abs(msg.linear.y) < 1e-6
         assert abs(v) < 1e-6 or abs(w) < 1e-6, ('mixed command', stage, v, w)
         self.command_counts[stage] += 1
         if not stage:
             return
         self.v, self.w = v, w
-        state = 'drive' if v > 1e-6 else ('turn' if abs(w) > 1e-6 else 'stop')
+        state = 'reverse' if v < -1e-6 else ('drive' if v > 1e-6 else (
+            'turn' if abs(w) > 1e-6 else 'stop'))
         if not self.states or state != self.states[-1]:
             if state != 'stop':
                 assert not self.states or self.states[-1] == 'stop'
@@ -134,20 +162,36 @@ class Harness:
         now = time.monotonic()
         dt = min(now - self.last, .05)
         self.last = now
-        # Match the configured vehicle sign. This cannot verify real wiring.
-        self.x += self.v * dt * math.cos(self.yaw)
-        self.y += self.v * dt * math.sin(self.yaw)
-        self.yaw += self.w * dt * SIGN
+        v, w = self.base.update(dt)
+        self.x += v * dt * math.cos(self.yaw)
+        self.y += v * dt * math.sin(self.yaw)
+        self.yaw += w * dt
+        if v < -.01 and self.reverse_start is None:
+            self.reverse_start = self.x
+        if (SCENARIO == 'rear_block' and self.reverse_start is not None and
+                self.reverse_start - self.x > .10 and not self.rear_block):
+            self.rear_block = True
+            self.rear_added_at = self.x
+            self.send_map()
         if not self.trace or math.hypot(self.x - self.trace[-1][0], self.y - self.trace[-1][1]) > .10:
             self.trace.append((self.x, self.y))
-        if not self.box_present and self.x >= -1.05:
+        if not self.box_present and self.x >= (-.48 if CORRIDOR else -1.05):
             self.box_present = True
             self.send_map()
-            print('Obstacle added after first 20 cm of motion', flush=True)
+            print('Obstacle added during navigation', self.x, flush=True)
         self.max_y = max(self.max_y, abs(self.y))
-        self.min_clearance = min(self.min_clearance,
-                                 math.hypot(max(0., abs(self.x) - .2), max(0., abs(self.y) - .3)))
-        assert self.min_clearance > .19, 'virtual robot entered the box'
+        for obstacle in self.boxes:
+            gap = footprint_gap(self.x, self.y, self.yaw, obstacle)
+            self.min_clearance = min(self.min_clearance, gap)
+            assert gap > 0, ('rectangular footprint collision', obstacle, self.x, self.y, self.yaw)
+        self.csv.write(f'{now},{self.x},{self.y},{self.yaw},{self.v},{self.w},{v},{w},'
+                       f'{self.min_clearance},{self.plan_count},{self.base.frames}\n')
+        if SCENARIO.startswith('stale_') and self.x > -.92 and self.lost_at is None:
+            self.lost_at = (now, self.x, self.y)
+        lost = self.lost_at is not None and now-self.lost_at[0] < 1.2
+        if lost and now-self.lost_at[0] > .7:
+            assert self.v == self.w == v == w == 0., 'motion after observation timeout'
+            assert math.dist((self.x, self.y), self.lost_at[1:]) < .20
         t = TransformStamped()
         t.header.stamp = self.node.get_clock().now().to_msg()
         t.header.frame_id = 'odom'
@@ -159,7 +203,20 @@ class Harness:
         odom.header, odom.child_frame_id = t.header, t.child_frame_id
         odom.pose.pose.position.x, odom.pose.pose.position.y = self.x, self.y
         odom.pose.pose.orientation = t.transform.rotation
-        self.odom.publish(odom)
+        if not (lost and SCENARIO == 'stale_pose'):
+            self.odom.publish(odom)
+        if now-self.last_scan >= .04 and not (lost and SCENARIO == 'stale_scan'):
+            self.last_scan = now
+            cloud = PointCloud2()
+            cloud.header.frame_id = 'base_footprint'
+            cloud.header.stamp = t.header.stamp
+            points = synthetic_scan(self.x, self.y, self.yaw, self.boxes, SCENARIO != 'blind')
+            cloud.height, cloud.width = 1, len(points)
+            cloud.fields = [PointField(name=name, offset=4*i, datatype=PointField.FLOAT32, count=1)
+                            for i, name in enumerate(('x', 'y', 'z'))]
+            cloud.point_step, cloud.row_step = 12, 12*len(points)
+            cloud.data = points.tobytes()
+            self.cloud.publish(cloud)
 
     def wait(self, done, seconds, label):
         end = time.monotonic() + seconds
@@ -192,13 +249,34 @@ class Harness:
         self.wait(request.done, 5, 'goal acceptance')
         assert request.result().accepted
         result = request.result().get_result_async()
-        self.wait(result.done, 75, 'goal not reached')
-        self.wait(lambda: self.v == self.w == 0.0, 2, 'stop at goal')
+        if SCENARIO == 'cancel':
+            self.wait(lambda: self.base.reverse, 60, 'no reverse before cancellation')
+            cancel = request.result().cancel_goal_async()
+            self.wait(cancel.done, 4, 'cancel failed')
+        self.wait(result.done, 135, 'goal not reached')
+        self.wait(lambda: self.v == self.w == self.base.v == self.base.w == 0., 2, 'stop at goal')
+        stopped = (self.x, self.y)
+        deadline = time.monotonic() + .50
+        self.wait(lambda: time.monotonic() >= deadline, 1., 'stationary interval')
+        assert math.dist(stopped, (self.x, self.y)) < .006
+        assert self.base.frames > 10 and self.box_present
+        assert math.dist((self.x, self.y), (-1.65 if CORRIDOR else -1.25, 0)) > .1
         print('Trace ' + ' '.join(f'{x:.2f},{y:.2f}' for x, y in self.trace + [(self.x, self.y)]))
         print(f'Actions turns={self.actions.count("turn")}, drives={self.actions.count("drive")}')
-        print(f'Nav2 result={result.result().status}, late_box={LATE_BOX}, final={self.x:.3f},{self.y:.3f}, '
+        print(f'Nav2 result={result.result().status}, case={SCENARIO}, trial={TRIAL}, '
+              f'final={self.x:.3f},{self.y:.3f}, error={math.hypot(self.x-1.25, self.y):.4f}, '
               f'plans={self.plan_count}, max lateral distance={self.max_y:.3f}, '
-              f'min center-to-box={self.min_clearance:.3f}, commands={self.command_counts}', flush=True)
+              f'minimum axis gap={self.min_clearance:.3f}, commands={self.command_counts}', flush=True)
+        if EXPECT_STOP:
+            assert result.result().status == (GoalStatus.STATUS_CANCELED if SCENARIO == 'cancel'
+                                              else GoalStatus.STATUS_ABORTED)
+            assert self.base.reverse == (SCENARIO != 'blind')
+            if SCENARIO == 'rear_block':
+                assert self.rear_block and self.rear_added_at - self.x < .09
+            return
+        assert self.base.reverse == CORRIDOR
+        if SCENARIO.startswith('stale_'):
+            assert self.lost_at is not None
         assert result.result().status == GoalStatus.STATUS_SUCCEEDED
         assert self.actions[:2] == ['turn', 'drive'] and self.actions.count('turn') >= 2
         assert self.plan_count > 1 and all(self.command_counts)
@@ -214,9 +292,9 @@ def main():
     base = Harness()
     servers = [
         ('nav2_controller', 'controller_server', []),
-        ('nav2_velocity_smoother', 'velocity_smoother', ['-r', 'cmd_vel_smoothed:=cmd_vel']),
+        ('nav2_velocity_smoother', 'velocity_smoother', ['-r', 'cmd_vel_smoothed:=ground_cmd']),
         ('nav2_planner', 'planner_server', []),
-        ('nav2_behaviors', 'behavior_server', []),
+        ('nav2_behaviors', 'behavior_server', ['-r', 'cmd_vel:=ground_cmd']),
         ('nav2_bt_navigator', 'bt_navigator', []),
     ]
     procs = []
@@ -224,6 +302,12 @@ def main():
         cfg = pathlib.Path(temp) / 'nav.yaml'
         cfg.write_text(yaml.safe_dump(parameters()))
         try:
+            for argv in (
+                    ['ros2', 'run', 'pb2025_nav_bringup', 'ground_guard.py', '--ros-args',
+                     '--params-file', str(cfg)],
+                    ['python3', str(ROOT/'src/serial_bridge/serial_bridge.py'), '--ros-args',
+                     '-p', 'serial_port:=' + base.base.port]):
+                procs.append(subprocess.Popen(argv, start_new_session=True))
             for package, exe, remap in servers:
                 if exe in ('controller_server', 'velocity_smoother'):
                     remap += ['-r', 'cmd_vel:=cmd_vel_controller']
@@ -242,6 +326,8 @@ def main():
                     proc.wait(timeout=4)
                 except subprocess.TimeoutExpired:
                     os.killpg(proc.pid, signal.SIGKILL)
+            base.base.close()
+            base.csv.close()
             base.node.destroy_node()
             rclpy.shutdown()
 

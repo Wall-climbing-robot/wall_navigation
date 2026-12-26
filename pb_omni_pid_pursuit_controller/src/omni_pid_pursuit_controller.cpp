@@ -180,6 +180,18 @@ void OmniPidPursuitController::configure(
     load("turn_timeout", cfg.turn_timeout);
     load("turn_sign", cfg.turn_sign);
     load("min_turn_speed", cfg.min_turn_speed);
+    load("execution_margin", ground_margin_);
+    load("reaction_time", ground_reaction_);
+    load("brake_deceleration", ground_brake_);
+    load("yaw_coast", ground_yaw_coast_);
+    load("goal_stop_radius", ground_stop_radius_);
+    ground_body_ = ground::bounds(costmap_ros_->getRobotFootprint());
+    if (!(ground_margin_ >= 0 && ground_margin_ < 1 && ground_reaction_ > 0 &&
+          ground_reaction_ < 5 && ground_brake_ > 0 && std::isfinite(ground_brake_) &&
+          ground_yaw_coast_ >= 0 && ground_yaw_coast_ <= 1.0 &&
+          ground_stop_radius_ > 0 && ground_stop_radius_ <= 0.08)) {
+      throw nav2_core::PlannerException("Invalid stopping envelope");
+    }
     cfg.turn_enter = use_rotate_to_heading_treshold_;
     cfg.max_turn_speed = std::min(v_angular_max_, -v_angular_min_);
     cfg.turn_gain = rotation_kp_;
@@ -357,6 +369,13 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeGroundCommand(
     }
     points.push_back({xy.x, xy.y});
   }
+  geometry_msgs::msg::TwistStamped out;
+  out.header = pose.header;
+  if (path.poses.size() == global_plan_.poses.size() &&
+      ground::range(points.back()) <= ground_stop_radius_) {
+    ground_motion_.reset();
+    return out;
+  }
   const auto target = ground::selectTarget(
     points, lookahead_dist_, cfg.turn_enter, cfg.corner_tolerance);
   // transformGlobalPlan already erased the prefix before path.poses.front().
@@ -377,46 +396,37 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeGroundCommand(
     throw nav2_core::PlannerException("Turn timed out. Check heading, turn sign and drive.");
   }
 
-  geometry_msgs::msg::TwistStamped out;
-  out.header = pose.header;
   if (cmd.linear == 0.0 && cmd.angular == 0.0) {
     return out;
   }
 
-  // Check the current footprint, the local plan and the actual straight line
-  // along base X. The latter can differ from the plan within the yaw tolerance.
-  nav_msgs::msg::Path samples;
-  auto sample = [&](double x, double y) {
-    geometry_msgs::msg::PoseStamped local, mapped;
-    local.header = path.header;
-    local.pose.position.x = x;
-    local.pose.position.y = y;
-    local.pose.orientation.w = 1.0;
-    if (!transformPose(costmap_ros_->getGlobalFrameID(), local, mapped)) {
-      throw nav2_core::PlannerException("Cannot transform collision sample");
-    }
-    samples.poses.push_back(mapped);
-  };
-  sample(0.0, 0.0);
-  if (cmd.linear > 0.0) {
-    const double span = std::min(lookahead_dist_, target.remaining);
-    const double step = costmap_->getResolution() * 0.5;
-    for (double x = step; x < span; x += step) {
-      sample(x, 0.0);
-    }
-    sample(span, 0.0);
-    for (const auto & p : points) {
-      sample(p.x, p.y);
-      if (ground::range(p) >= span) {
-        break;
-      }
-    }
+  geometry_msgs::msg::PoseStamped base;
+  if (!transformPose(costmap_ros_->getGlobalFrameID(), pose, base)) {
+    throw nav2_core::PlannerException("Cannot locate footprint on local map");
   }
-  if (isCollisionDetected(samples)) {
-    throw nav2_core::PlannerException("Ground path blocked. Stop and replan.");
+  const ground::Point center{base.pose.position.x, base.pose.position.y};
+  const double yaw = tf2::getYaw(base.pose.orientation);
+  const ground::Clearance<nav2_costmap_2d::Costmap2D> check(*costmap_, ground_body_);
+  const double angle = std::atan2(target.aim.y, target.aim.x);
+  if (cmd.angular != 0.0) {
+    // turn_sign maps ROS bearing to wheel wiring. Sweep physical yaw, including
+    // the selected direction across +/- pi and an allowance for coasting.
+    const double direction = std::copysign(1.0, cmd.angular * cfg.turn_sign);
+    const double sweep = angle * direction < 0 ? 2 * ground::pi - std::abs(angle) : std::abs(angle);
+    if (!check.turn(center, yaw, direction * (sweep + ground_yaw_coast_), ground_margin_)) {
+      throw nav2_core::PlannerException("Insufficient clearance for corner sweep");
+    }
+  } else {
+    const double v = std::min(cmd.linear, ground_speed_limit_);
+    const double brake = v * ground_reaction_ + v * v / (2.0 * ground_brake_);
+    const double span = std::max(brake, std::min(lookahead_dist_, target.remaining));
+    // Check both the intended route and where uncorrected straight motion leads.
+    if (!check.straight(center, yaw, span, ground_margin_) ||
+        !check.straight(center, yaw + angle, span, ground_margin_)) {
+      throw nav2_core::PlannerException("Ground path blocked. Stop and replan.");
+    }
+    out.twist.linear.x = v;
   }
-
-  out.twist.linear.x = std::min(cmd.linear, ground_speed_limit_);
   out.twist.angular.z = cmd.angular;
   return out;
 }

@@ -1,5 +1,8 @@
 <class_libraries>
     <library path="pb_omni_pid_pursuit_controller">
+        <class type="pb_omni_pid_pursuit_controller::GroundGoalChecker" base_class_type="nav2_core::GoalChecker">
+            <description>Ground goal with stable pose confirmation.</description>
+        </class>
         <class type="pb_omni_pid_pursuit_controller::GroundThetaStar" base_class_type="nav2_core::GlobalPlanner">
             <description>Theta* with a checked final connection to the requested position.</description>
         </class>

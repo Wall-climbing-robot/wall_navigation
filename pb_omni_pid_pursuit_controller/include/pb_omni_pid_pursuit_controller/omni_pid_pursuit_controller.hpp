@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "nav2_core/controller.hpp"
+#include "pb_omni_pid_pursuit_controller/ground_clearance.hpp"
 #include "pb_omni_pid_pursuit_controller/ground_motion.hpp"
 #include "pb_omni_pid_pursuit_controller/pid.hpp"
 #include "visualization_msgs/msg/marker_array.hpp"
@@ -269,6 +270,12 @@ private:
   double last_velocity_scaling_factor_{0.0};
   bool turn_then_drive_{false};
   ground::Settings ground_settings_;
+  ground::Body ground_body_;
+  double ground_margin_{0.025};
+  double ground_reaction_{0.30};
+  double ground_brake_{0.5};
+  double ground_yaw_coast_{0.12};
+  double ground_stop_radius_{0.07};
   ground::GroundMotion ground_motion_;
   double ground_speed_limit_{0.0};
 

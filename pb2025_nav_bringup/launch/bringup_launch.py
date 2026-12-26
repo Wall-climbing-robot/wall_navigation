@@ -183,6 +183,7 @@ def generate_launch_description():
                     os.path.join(launch_dir, "navigation_launch.py")
                 ),
                 launch_arguments={
+                    "velocity_output": LaunchConfiguration("velocity_output", default="cmd_vel"),
                     "namespace": namespace,
                     "use_sim_time": use_sim_time,
                     "autostart": autostart,
