@@ -12,10 +12,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [box, late_box, retreat, blind, rear_block, cancel, stale_scan, stale_pose]
-      max-parallel: 8
+        # Normal pushes: a single trial per scene. Full run: 20 fresh VMs,
+        # each testing all eight cases with a unique parameter combination.
+        batch: ${{ fromJSON((vars.GROUND_TRIALS == '20' || contains(github.event.head_commit.message, '[ground-20]')) && '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]' || '["box","late_box","retreat","blind","rear_block","cancel","stale_scan","stale_pose"]') }}
+      max-parallel: 20
     runs-on: ubuntu-24.04
-    timeout-minutes: 110
+    timeout-minutes: 45
     container: ros:humble-ros-base-jammy
     defaults:
       run:
@@ -75,42 +77,70 @@ jobs:
             exit 1
           fi
           grep -E '^Stop frame|^Serial mapping|^Firmware parser' /tmp/serial.log | tee -a "$GITHUB_STEP_SUMMARY"
-          if [[ "${{ matrix.scenario }}" == "box" ]]; then
-            echo "::notice::$(grep '^Stop frame' /tmp/serial.log) $(grep '^Scenario' /tmp/geometry.log | tr '\n' ' ')"
-          fi
-      - name: Single goal on a virtual SC-09 via serial
+      - name: Run isolated Nav2 scenarios via virtual serial
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
-          ROS_DOMAIN_ID: '93'
-          SCENARIO: ${{ matrix.scenario }}
-          REPEATS: ${{ vars.GROUND_TRIALS || '1' }}
+          BATCH: ${{ matrix.batch }}
         run: |
           source /opt/ros/humble/setup.bash
           source install/setup.bash
-          [[ "$REPEATS" == 1 || "$REPEATS" == 20 ]] || exit 2
+          cases=(box late_box retreat blind rear_block cancel stale_scan stale_pose)
+          if [[ "$BATCH" =~ ^[0-9]+$ ]]; then
+            trial="$BATCH"
+          else
+            trial=0
+            cases=("$BATCH")
+          fi
+          mkdir -p /tmp/results
           failures=0
-          for ((i=0; i<REPEATS; i++)); do
-            log="/tmp/nav-$i.log"
-            if ! GROUND_TRIAL="$i" timeout 260s python3 -u test/ground_navigation_ros.py > "$log" 2>&1; then
-              tail -80 "$log"
-              echo "::error::Trial $i failed. $(grep -Ei 'at .*yaw=|Nav2 result|guard\]|exception|error|failed|blocked|fatal|cannot|invalid' "$log" | tail -7 | tr '\n' ' ' | cut -c1-1100)"
-              echo "::notice::$(grep -Ei 'at .*yaw=|Nav2 result|guard\]|exception|error|failed|blocked|fatal|cannot|invalid' "$log" | head -9 | tr '\n' ' ' | cut -c1-1050)"
+          for idx in "${!cases[@]}"; do
+            scene="${cases[$idx]}"
+            log="/tmp/results/$scene-$trial.log"
+            echo "Starting $scene trial $trial"
+            if SCENARIO="$scene" GROUND_TRIAL="$trial" ROS_DOMAIN_ID=$((93+idx)) \
+                timeout -k 10s 260s python3 -u test/ground_navigation_ros.py > "$log" 2>&1; then
+              echo 'GROUND_TRIAL_PASSED' >> "$log"
+            else
               failures=$((failures+1))
+              tail -60 "$log"
+              echo "::error::$scene #$trial: $(grep -Ei 'at .*yaw=|Nav2 result|guard\]|exception|error|failed|blocked|fatal|cannot|invalid' "$log" | tail -6 | tr '\n' ' ' | cut -c1-720)"
+            fi
+            if [[ -f "/tmp/trajectory-$trial.csv" ]]; then
+              mv "/tmp/trajectory-$trial.csv" "/tmp/results/$scene-$trial.csv"
             fi
             grep -E '^Nav2 result|^Actions turns' "$log" >> "$GITHUB_STEP_SUMMARY" || true
           done
-          echo "::notice::$(grep '^Nav2 result' "$log" || true) $(grep '^Actions turns' "$log" || true)"
-          echo "Scenario $SCENARIO: $((REPEATS-failures)) / $REPEATS passed" | tee -a "$GITHUB_STEP_SUMMARY"
-          # Preserve all failures for triage even if the arrival-rate target was met.
           test "$failures" -eq 0
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: ground-${{ matrix.scenario }}
+          name: ground-${{ matrix.batch }}
           path: |
-            /tmp/nav-*.log
+            /tmp/results/
             /tmp/build.log
-            /tmp/geometry.log
             /tmp/serial.log
-            /tmp/trajectory-*.csv
-          if-no-files-found: ignore
+            /tmp/geometry.log
+          if-no-files-found: error
+
+  report:
+    needs: humble
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: ground-*
+          path: records
+      - name: Check all trial IDs and summarize
+        env:
+          EXPECTED: ${{ (vars.GROUND_TRIALS == '20' || contains(github.event.head_commit.message, '[ground-20]')) && '20' || '1' }}
+        run: python3 test/ground_summary.py records "$EXPECTED"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: sc09-results
+          path: results.csv
+          if-no-files-found: error

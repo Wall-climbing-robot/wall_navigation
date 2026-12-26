@@ -313,8 +313,9 @@ class Harness:
 
 
 def main():
-    if os.getenv('ROS_LOCALHOST_ONLY') != '1' or os.getenv('ROS_DOMAIN_ID') != '93':
-        raise RuntimeError('Requires isolated CI ROS domain 93 with no hardware')
+    if (os.getenv('ROS_LOCALHOST_ONLY') != '1' or os.getenv('GITHUB_ACTIONS') != 'true'
+            or os.getenv('ROS_DOMAIN_ID') not in {str(i) for i in range(93, 101)}):
+        raise RuntimeError('Requires isolated CI ROS domain 93-100 with no hardware')
     rclpy.init()
     base = Harness()
     servers = [
